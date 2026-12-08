@@ -1,0 +1,7 @@
+{
+  "name": "skill-scan",
+  "description": "Three skills that find new AI skills on GitHub's trending page, keep the ones that fit you, and customise each one before it's installed.",
+  "version": "1.0.0",
+  "author": { "name": "Art of the Possible", "url": "https://theaotp.com" },
+  "license": "MIT"
+}

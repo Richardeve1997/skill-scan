@@ -1,0 +1,7 @@
+{
+  "name": "artofthepossible",
+  "owner": { "name": "Art of the Possible" },
+  "plugins": [
+    { "name": "skill-scan", "source": "./", "description": "Find, filter, customise and install new AI skills on a schedule." }
+  ]
+}
