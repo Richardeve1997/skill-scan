@@ -32,4 +32,4 @@ One line per skill: the name, the repo as a link, the stars it gained, and why i
 
 The list ends with AI repos that have no skills inside. Name up to three that fit this person's work as "worth a look". They're tools to read about, so don't install them.
 
-Go on to `skill-customise` with the ones you kept. If you kept none, run `SCAN done` and say there was nothing worth adding this time.
+Go on to `skill-customise` with the ones you kept. It gets each one ready for the user's review; only they can approve an install. If you kept none, run `SCAN done` and say there was nothing worth adding this time.

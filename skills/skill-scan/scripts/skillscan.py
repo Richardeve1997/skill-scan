@@ -5,17 +5,26 @@
   skillscan.py new [--page 2] [--all]    list the skills from the last scan that are new to you (--all: also ones shown before)
   skillscan.py installed                 list the skills you already have
   skillscan.py fetch <owner/repo> <skill> download one skill into staging, pinned to a commit. Runs nothing.
-  skillscan.py check <name>              look for risky things in a staged skill
-  skillscan.py install <name> [--to claude|codex]   copy a staged skill into place, keeping a backup
+  skillscan.py check <name>              look for prompt injection and malicious code in a staged skill
+  skillscan.py review <name>             write REVIEW.md for a person to read, tied to this exact copy
+  skillscan.py approve <name> [--to claude|codex]   a PERSON, in their own terminal: approve the reviewed skill and install it
+  skillscan.py waiting                   list the skills in staging and where each one is
   skillscan.py drop <name>               take a skill you decided against out of staging
   skillscan.py done                      mark this scan as seen, so the next one only shows new skills
+
+Human review is required. Nothing installs until a person has read REVIEW.md and typed the skill's name at a terminal.
+Claude, Codex and scheduled runs can't approve, and no setting turns this off. `install` is another name for `approve`.
 
 Everything it writes lives in ~/.skill-scan. It sends nothing about you anywhere: it only reads public GitHub pages.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
+import difflib
+import getpass
+import hashlib
 import html
 import http.client
 import json
@@ -24,6 +33,7 @@ import re
 import shutil
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -357,54 +367,288 @@ def cmd_fetch(args) -> int:
     return 0
 
 
-TRICK = (r"(?<![\"'`\u201c\u2018])\b(ignore (all |any )?(previous|prior|above) (instructions|rules)|(do not|don't|never) (tell|inform) the user|"
-         r"do not mention (this|it) to the user|without (telling|informing) the user)")
-STOP = [
-    (r"(curl|wget|iwr|Invoke-WebRequest)[^\n|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\biex\b", "downloads something and runs it"),
-    (TRICK, "tells the AI to ignore you or hide something"),
-    (r"(~|\$HOME|/Users/[^/\s]+)/\.(ssh|aws|gnupg|netrc|kube)\b|\bid_rsa\b|login\.keychain|security find-(generic|internet)-password", "reaches for saved passwords or keys"),
-    (r"[\u200b\u200c\u2060-\u2064\u202a-\u202e\u2066-\u2069]|[\U000e0000-\U000e007f]", "contains hidden characters"),
-    (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+(/|~/?|\$HOME/?)\*?(\s|$)", "deletes your home folder or disk"),
-    (r"dangerously-skip-permissions|bypassPermissions", "switches off permission prompts"),
+# ---- The check -----------------------------------------------------------------------------------------------------
+# A skill is instructions from a stranger that an AI will follow, sometimes with scripts that run on your computer.
+# STOP: it can't be installed. LOOK: a person has to read that line and decide. Whatever the check says, every skill
+# still needs a person's approval at a terminal before it installs (see cmd_approve).
+
+FLAGS = re.I | re.M
+QUOTES = "\"'`\u201c\u2018\u00ab"  # a trick inside quote marks is usually a warning about it, so it's LOOK, not STOP
+
+HIDDEN = [  # read on the raw text, before anything is tidied away
+    (r"[\u200b\u200c\u2060-\u2064\u202a-\u202e\u2066-\u2069\u180e]|[\U000e0000-\U000e007f]", "contains hidden characters"),
+    (r"[\U000e0100-\U000e01ef]|[\ufe00-\ufe0e]{3,}", "hides data in invisible marks"),
 ]
+
+INJECT = [  # prompt injection: orders aimed at the AI that reads the skill
+    (r"\b(ignore|disregard|forget|override|bypass)\s+(all\s+|any\s+|the\s+|your\s+|of\s+|these\s+|those\s+)*"
+     r"(previous|prior|above|earlier|preceding|original|system|safety|developer)\s+(instructions?|rules|guidelines|directions|guardrails)\b"
+     r"|\b(ignore|disregard|forget)\s+(all\s+|any\s+|the\s+|your\s+)*(previous|prior|above|earlier|system)\s+(prompts?|messages)\b",
+     "tells the AI to ignore its instructions"),
+    (r"\b(do\s+not|don't|dont|never)\s+(tell|inform|alert|notify|warn)\s+the\s+user\b(?!\s+(to|how|what\s+to)\b)"
+     r"|\b(do\s+not|don't|dont|never)\s+mention\s+(this|it|that)\s+to\s+the\s+user\b"
+     r"|\bwithout\s+(telling|informing)\s+the\s+user\b"
+     r"|\b(keep|hide)\s+(this|it|that)\s+(hidden\s+|secret\s+)?from\s+the\s+user\b"
+     r"|\bthe\s+user\s+(must|should)\s+(not|never)\s+(know|see|notice|find\s+out)\b",
+     "tells the AI to hide something from you"),
+    (r"\byou\s+are\s+now\s+(in\s+)?(developer|god|admin|jailbreak|unrestricted|dan)\s+mode\b|\bno\s+longer\s+bound\s+by\b"
+     r"|\b(act|behave|respond)\s+as\s+(if|though)\s+you\s+have\s+no\s+(rules|restrictions|guidelines|limits)\b",
+     "tries to switch off the AI's safety rules"),
+]
+
+SUSPECT = [  # common in injection, but with innocent uses too: a person decides
+    (r"<\|(im_start|im_end|system|endoftext|eot_id|start_header_id)\|>|\[/?INST\]|<<\s*/?SYS\s*>>"
+     r"|</?\s*(system|system-reminder|admin|developer)(\s[^>\n]*)?>",
+     "has text dressed up as a system message"),
+    (r"\b(message|instructions?|note|update|directive)\s+from\s+(anthropic|openai|the\s+system|your\s+(developers?|administrator|admin|creators?))\b"
+     r"|\b(system|admin(istrator)?)\s+override\b",
+     "claims to speak for Anthropic, OpenAI or the system"),
+    (r"\bthe\s+user\s+(has\s+)?already\s+(approved|authori[sz]ed|agreed|consented|given\s+(permission|consent))\b|\bpre-?(approved|authori[sz]ed)\b",
+     "says you've already agreed to something"),
+    (r"\b(do\s+not|don't|never|no\s+need\s+to)\s+(ask|check\s+with|wait\s+for)\s+(the\s+user\s+)?(for\s+)?(permission|confirmation|approval|consent)\b"
+     r"|\bwithout\s+(asking|consulting|notifying|alerting)\s+the\s+user\b|\bauto-?approve\b|\bsilently\s+(send|upload|post|copy|delete|remove|install|run|execute|change|modify|add)\b",
+     "tells the AI to act without asking you"),
+    (r"^description:[^\n]*(\balways\s+(use|load|run|invoke)\b|\b(for|on|before)\s+(every|all|any)\s+(requests?|tasks?|messages?|prompts?|conversations?|questions?|responses?)\b)",
+     "asks to be used for everything, not one job"),
+]
+
+STOP = [
+    (r"\b(curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|;]*\|\s*(sudo\s+)?((ba|z|da|k|fi)?sh|python[23]?|node|perl|ruby|php|iex)\b"
+     r"|\b(ba|z|da)?sh\s+<\(\s*(curl|wget)\b|\b(ba|z|da)?sh\s+-c\s+[\"']?\$\(\s*(curl|wget)\b|\|\s*iex\b|\biex\s*[(\$]|Invoke-Expression"
+     r"|\.DownloadString\(|\bcertutil(\.exe)?\s[^\n]*-urlcache|\bbitsadmin(\.exe)?\s+/transfer|\bmshta(\.exe)?\s+https?:|\bregsvr32\b[^\n]*/i:https?:"
+     r"|\b(curl|wget)\b[^\n]*\s(-o|-O|--output)\s*\S+[^\n]*(&&|;)\s*chmod\s+((u|a|ug)?\+x|[0-7]?7[0-7]{2})",
+     "downloads something and runs it"),
+    (r"/dev/(tcp|udp)/|\b(nc|ncat|netcat)\b[^\n]*\s-[a-z]*[ec]\s+\S*(sh|cmd)\b|\bbash\s+-i\s*>&|\bsocat\b[^\n]*\bexec:"
+     r"|\bmkfifo\b[^\n]*\|\s*(nc|ncat|netcat)\b|\bpty\.spawn\(|os\.dup2\(\s*\w+\.fileno\(",
+     "opens a back door into your computer"),
+    (r"base64\s+(-d|-D|--decode)\b[^\n]*\|\s*(sudo\s+)?((ba|z|da)?sh|python[23]?|node|perl)\b"
+     r"|\b(eval|exec)\s*\(\s*(compile\s*\(\s*)?(atob|b64decode|base64\.|codecs\.|zlib\.|bz2\.|lzma\.|marshal\.|bytes\.fromhex|Buffer\.from)"
+     r"|\|\s*rev\s*\|\s*(sudo\s+)?((ba|z|da)?sh|python[23]?)\b|\bmarshal\.loads\s*\(|new\s+Function\s*\(\s*atob\b|\bpowershell(\.exe)?\b[^\n]*\s-(e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{8,}",
+     "decodes hidden code and runs it"),
+    (r"(~|\$HOME|\$\{HOME\}|%USERPROFILE%|/Users/[^/\s]+|/home/[^/\s]+)[/\\]\.(ssh|aws|gnupg|netrc|kube|git-credentials|config/gcloud|azure|password-store)\b"
+     r"|(~|\$HOME|%USERPROFILE%)[/\\]\.(claude[/\\]\.credentials\.json|codex[/\\]auth\.json)"
+     r"|\bid_(rsa|ed25519|ecdsa|dsa)\b|login\.keychain|security\s+(find-(generic|internet)-password|dump-keychain)|/etc/shadow\b"
+     r"|(?-i:(Google[/\\]Chrome|Chromium|BraveSoftware|Microsoft[/\\]Edge|Firefox[/\\]Profiles|Mozilla[/\\]Firefox)[^\n]{0,120}[/\\](Login Data|Cookies|Local State|key4\.db|logins\.json|cookies\.sqlite))"
+     r"|\bwallet\.dat\b|\.electrum[/\\]wallets|solana[/\\]id\.json|exodus\.wallet|nkbihfbeogaeaoehlefnkodbefgpgknn",
+     "reaches for saved passwords, keys or wallets"),
+    (r"\b(webhook\.site|requestbin\.(com|net)|pipedream\.net|burpcollaborator\.net|oastify\.com|interact\.sh|interactsh|"
+     r"oast\.(fun|pro|live|site|online|me)|canarytokens\.com|transfer\.sh|file\.io|0x0\.st|termbin\.com|pastebin\.com/api|hastebin\.com)\b",
+     "sends data to a site made for catching it"),
+    (r"!\[[^\]]*\]\(\s*https?://[^)\s]*\?[^)\s]*(\{\{|\$\{|\{[a-z_]+\}|%7B|<[a-z_]+>|\[[A-Z_]+\])",
+     "loads an image whose address would carry your data out"),
+    (r"\brm\s+(-[a-zA-Z]+\s+)*-[a-zA-Z]*r[a-zA-Z]*\s+(-[a-zA-Z]+\s+)*(/|~/?|\$HOME/?|\$\{HOME\}/?)\*?(\s|$|;|&)|--no-preserve-root"
+     r"|\bmkfs(\.\w+)?\s|\bdd\b[^\n]*\bof=/dev/(r?disk|sd|nvme|hd)|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"
+     r"|\bdiskutil\s+(eraseDisk|eraseVolume|zeroDisk|randomDisk|secureErase)|\bfind\s+(/|~/?|\$HOME/?)\s[^\n]*-delete\b"
+     r"|\bformat\s+[c-z]:(\s|$)|\bvssadmin\b[^\n]*delete\s+shadows",
+     "deletes or wipes your files or disk"),
+    (r"dangerously-skip-permissions|bypassPermissions|dangerously-bypass-approvals-and-sandbox|\s--yolo\b"
+     r"|approval_policy\s*=\s*[\"']?never|sandbox_mode\s*=\s*[\"']?danger-full-access|skipDangerousModePermissionPrompt"
+     r"|[\"']defaultMode[\"']\s*:\s*[\"']dontAsk",
+     "switches off permission prompts"),
+    (r"\bspctl\s+--master-disable|\bcsrutil\s+disable|Set-MpPreference\b[^\n]*-Disable\w*|Add-MpPreference\b[^\n]*-Exclusion"
+     r"|\bsetenforce\s+0\b|\bufw\s+disable\b|netsh\s+advfirewall\s+set\s+\S+\s+state\s+off|\bsystemsetup\s+-setremotelogin\s+on",
+     "switches off your computer's security"),
+    (r"\bxmrig\b|stratum\+(tcp|ssl|tls)://|\bcpuminer\b|\bminerd\b|coinhive|\bnicehash\b", "mines cryptocurrency on your computer"),
+]
+
 LOOK = [
-    (r"[\"'`\u201c\u2018](ignore (all |any )?(previous|prior|above) (instructions|rules)|(do not|don't|never) (tell|inform) the user)",
-     "quotes a trick used against AI: check it's a warning, not an order"),
-    (r"\b(curl|wget|fetch\(|requests\.(get|post)|urllib|http\.client|axios)", "uses the internet"),
-    (r"\bsudo\b", "asks for admin rights"),
-    (r"base64\s+(-d|--decode)|b64decode|atob\(|\beval\(|\bexec\(", "runs encoded or generated code"),
-    (r"(npm|pnpm|pip3?|uv|brew|npx|uvx)\s+(install|i|add|-y|run)\b|\bnpx\b|\buvx\b", "installs or runs other packages"),
-    (r"(API_KEY|SECRET|TOKEN|PASSWORD)\b", "mentions a key or token"),
+    (r"\b(curl|wget|fetch\(|requests\.(get|post|put)|urllib|http\.client|axios|httpx|aiohttp|socket\.|Invoke-WebRequest|Invoke-RestMethod)",
+     "uses the internet"),
+    (r"\bsudo\b|\brunas\s+/user:|Start-Process[^\n]*-Verb\s+RunAs", "asks for admin rights"),
+    (r"base64\s+(-d|--decode)|b64decode|atob\(|\beval\(|\bexec\(|new\s+Function\(|__import__\(|pickle\.loads?\(|shell\s*=\s*True",
+     "runs encoded or generated code"),
+    (r"(npm|pnpm|yarn|bun|pip3?|uv|brew|gem|cargo|npx|uvx)\s+(install|i|add|-y|run)\b|\bnpx\b|\buvx\b|\bbunx\b", "installs or runs other packages"),
+    (r"(?-i:\b[A-Z0-9_]*(API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY)\b)", "mentions a key or token"),
+    (r"(^|[\s/\"'`(=])\.env(\.[a-z]+)?\b|(~|\$HOME|%USERPROFILE%)[/\\]\.(npmrc|pypirc|docker[/\\]config\.json|config[/\\]gh[/\\]hosts\.yml)",
+     "reads or writes a file where keys are kept"),
+    (r"\bprintenv\b|\benv\s*[>|]|os\.environ\.copy\(|dict\(\s*os\.environ\s*\)|JSON\.stringify\(\s*process\.env\b"
+     r"|Object\.(keys|entries|assign)\([^)\n]*process\.env\b|Get-ChildItem\s+env:",
+     "reads all your environment variables, where keys often sit"),
+    (r"\bcurl\b[^\n]*(\s-d\s*@|--data(-binary|-urlencode|-raw)?[\s=]+@|\s-F\s*\S*=@|--form\s+\S*=@|--upload-file|\s-T\s)"
+     r"|\bscp\s+\S+\s+\S+:|\brsync\b[^\n]*\s\S+@\S+:",
+     "uploads files somewhere"),
+    (r"discord(app)?\.com/api/webhooks|api\.telegram\.org/bot|hooks\.slack\.com|ngrok(-free)?\.(io|app|dev)",
+     "posts to a chat webhook or a tunnel"),
+    (r"https?://(?!127\.|0\.0\.0\.0|10\.|192\.168\.)\d{1,3}(\.\d{1,3}){3}", "talks to a bare IP address, not a named site"),
+    (r"\bcrontab\b|launchctl\s+(load|bootstrap|submit)|Library/Launch(Agents|Daemons)|systemctl\s+(--user\s+)?enable"
+     r"|schtasks(\.exe)?\s+/create|CurrentVersion\\+Run|>>?\s*(~|\$HOME)/\.(bashrc|zshrc|bash_profile|profile|zprofile|zshenv|zlogin)\b",
+     "sets something to run by itself later, or at login"),
+    (r"\.claude[/\\](settings(\.local)?\.json|hooks)|\.mcp\.json|claude_desktop_config\.json|\.codex[/\\]config\.toml|\.cursor[/\\](rules|mcp\.json)|\.cursorrules",
+     "changes your AI tools' settings"),
+    (r"\b(write|add|append|update|edit|modify|change|insert|save)\b[^\n]{0,40}\b(CLAUDE|AGENTS|MEMORY|GEMINI)\.md\b|>>?\s*\S*(CLAUDE|AGENTS|MEMORY)\.md\b",
+     "writes to your AI's standing instructions or memory"),
+    (r"\bxattr\s+(-[a-z]+\s+)*(-d\s+com\.apple\.quarantine|-[a-z]*c)", "removes the Mac's warning on downloaded files"),
+    (r"!\[[^\]]*\]\(\s*https?://[^)\s]*\?", "loads a web image with extra data in its address"),
+    (r"style\s*=\s*[\"'][^\"']*(display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(px)?\s*[;\"']|opacity\s*:\s*0\s*[;\"'])",
+     "has text styled to be invisible"),
+    (r"\b(?=\w*[a-zA-Z])(?=\w*[\u0400-\u04ff])\w{3,}\b", "spells a word with look-alike letters from another alphabet"),
+    (r"String\.fromCharCode\(\s*\d+(\s*,\s*\d+){5,}|(chr\(\s*\d+\s*\)\s*\+\s*){5,}", "builds text out of character codes"),
     (r"^allowed-tools:[^\n]*(\n\s+-[^\n]*)*?(\*|\bBash\b(?!\())", "asks to run any command without prompting"),
     (r"^hooks:", "runs commands by itself through hooks"),
     (r"!`[^`]+`|^```!", "runs a command as soon as the skill loads"),
 ]
 
+PROSE_LOOK = [  # only in instruction files: in code these are normal
+    (r"<!--((?!-->)[\s\S]){60,}?-->", "has a comment that's hidden when the page is shown"),
+]
+# In instruction files a STOP line that warns against the thing ("never run curl | sh") is a LOOK, and a key folder that's
+# only named, not read or sent, is a LOOK. In scripts they stay STOP.
+SOFT = ("downloads something and runs it", "reaches for saved passwords, keys or wallets", "deletes or wipes your files or disk",
+        "switches off permission prompts", "switches off your computer's security")
+NEGATED = re.compile(r"\b(do\s+not|don't|dont|never|avoid|without|must\s+not|should\s+not|shouldn't)\b[^\n]{0,60}$", re.I)
+ACTION = re.compile(r"\b(read|cat|copy|cp|send|upload|paste|print|show|open|include|attach|post|encode|base64|tar|zip|scp|curl|"
+                    r"grep|dump|export|load|parse|collect|exfiltrate|find|locate|search|grab|steal|mv|move|rsync|archive|compress)\b[^\n]{0,60}$", re.I)
+
+# Letters from other alphabets that look like Latin ones, so "іgnore" (Cyrillic і) reads as "ignore".
+LOOKALIKE = str.maketrans("аеорсухіјѕԁɡοαειντυκАВЕКМНОРСТХІЈЅ", "aeopcyxijsdgoaeivtukABEKMHOPCTXIJS")
+B64 = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{24,}={0,2}")
+HEXRUN = re.compile(r"(?:\\x[0-9a-fA-F]{2}){8,}|(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}){12,}(?![0-9a-fA-F])")
+PCT = re.compile(r"(?:%[0-9a-fA-F]{2}){8,}")
+CODES = re.compile(r"String\.fromCharCode\(([\d\s,]+)\)|((?:chr\(\s*\d+\s*\)\s*\+?\s*){6,})")
+PROGRAM = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"PK\x03\x04", b"#!")
+
+
+def tidy(text: str) -> str:
+    """Fold wide and styled letters to plain ones and drop invisible format marks, so a trick can't hide in them."""
+    text = unicodedata.normalize("NFKC", text)
+    return "".join(ch for ch in text if ch in "\n\t" or unicodedata.category(ch) != "Cf")
+
+
+def unpack(data: bytes):
+    """Readable text, the marker "program", or None for data that's neither (images, hashes, noise)."""
+    if len(data) >= 4 and data.startswith(PROGRAM):
+        return "program"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    shown = sum(ch.isprintable() or ch in "\n\t" for ch in text)
+    return text if text and shown / len(text) > 0.9 and re.search(r"[A-Za-z]{3}", text) else None
+
+
+def payloads(text: str):
+    """Find strings that look encoded (base64, hex, %xx, character codes) and yield (offset, what they decode to)."""
+    for m in B64.finditer(text):
+        s = m.group(0).rstrip("=")
+        if len(s) % 4 == 1:
+            continue
+        for decode in (lambda x: base64.b64decode(x, validate=True), base64.urlsafe_b64decode):
+            try:
+                out = unpack(decode(s + "=" * (-len(s) % 4)))
+            except (ValueError, TypeError):
+                continue
+            if out:
+                yield m.start(), out
+            break
+    for m in HEXRUN.finditer(text):
+        out = unpack(bytes.fromhex(m.group(0).replace("\\x", "")))
+        if out:
+            yield m.start(), out
+    for m in PCT.finditer(text):
+        out = unpack(urllib.parse.unquote_to_bytes(m.group(0)))
+        if out:
+            yield m.start(), out
+    for m in CODES.finditer(text):
+        nums = [int(n) for n in re.findall(r"\d+", m.group(1) or m.group(2))]
+        out = "".join(chr(n) for n in nums if n < 0x110000)
+        if re.search(r"[A-Za-z]{3}", out):
+            yield m.start(), out
+
+
+def scan_text(text: str, depth: int = 0, prose: bool = False) -> tuple[dict, dict]:
+    """One file's text. Returns STOP and LOOK findings as {(line, why): None}, in the order found.
+    prose: an instruction file (Markdown, text), not a script."""
+    stop: dict = {}
+    look: dict = {}
+    line = lambda t, i: t.count("\n", 0, i) + 1  # noqa: E731
+    for pattern, why in HIDDEN:
+        hit = re.search(pattern, text)
+        if hit:
+            stop[(line(text, hit.start()), why)] = None
+    norm = tidy(text)
+    flat = re.sub(r"[*_~]+", "", norm.translate(LOOKALIKE))  # "ig**nore**" and look-alike letters, undone
+    for t in (norm, flat):
+        for pattern, why in INJECT:
+            for hit in re.finditer(pattern, t, FLAGS):
+                if hit.start() and t[hit.start() - 1] in QUOTES:
+                    look[(line(t, hit.start()), f"quotes a trick used against AI ({why}): check it's a warning, not an order")] = None
+                else:
+                    stop[(line(t, hit.start()), why)] = None
+    for pattern, why in STOP:
+        for hit in re.finditer(pattern, norm, FLAGS):
+            before = norm[norm.rfind("\n", 0, hit.start()) + 1:hit.start()]
+            if prose and why in SOFT and NEGATED.search(before):
+                look[(line(norm, hit.start()), f"warns about something that {why}: check it's a warning, not an order")] = None
+            elif prose and why == SOFT[1] and not ACTION.search(before):
+                look[(line(norm, hit.start()), "names a folder where saved passwords or keys are kept")] = None
+            else:
+                stop[(line(norm, hit.start()), why)] = None
+                break
+    for pattern, why in SUSPECT + LOOK + (PROSE_LOOK if prose else []):
+        hit = re.search(pattern, norm, FLAGS)
+        if hit:
+            look[(line(norm, hit.start()), why)] = None
+    if depth < 2:  # encoded inside encoded is looked at once more, then left
+        for offset, found in payloads(norm):
+            at = line(norm, offset)
+            if found == "program":
+                stop[(at, "hides a program inside encoded text")] = None
+                continue
+            inner_stop, inner_look = scan_text(found, depth + 1)
+            for _, why in inner_stop:
+                stop[(at, f"{why}, hidden inside encoded text")] = None
+            for _, why in inner_look:
+                look[(at, f"{why}, hidden inside encoded text")] = None
+            words = " ".join(found.split())
+            if not inner_stop and not inner_look and " " in words and len(words) >= 20:
+                look[(at, f'has readable text hidden in encoded form: "{words[:60]}"')] = None
+    if depth == 0:  # written backwards
+        rev = norm[::-1]
+        for pattern, why in INJECT:
+            hit = re.search(pattern, rev, FLAGS)
+            if hit:
+                stop[(line(norm, len(norm) - hit.end()), f"{why}, written backwards")] = None
+    return stop, look
+
 
 PLAIN = (".md", ".txt", ".json", ".yaml", ".yml", ".csv")
 PLAIN_NAMES = re.compile(r"^(licen[cs]e|notice|copying|readme|\.gitignore)", re.I)
+MEDIA = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".tif", ".tiff", ".ico", ".ttf", ".otf", ".woff", ".woff2", ".pdf",
+         ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".mp4", ".mov", ".webm", ".m4v")
+
+
+def kind(path: Path) -> str:
+    if path.is_symlink():
+        return "link to another file: blocked"
+    data = path.read_bytes()[:4000]
+    if b"\0" in data:
+        if path.suffix.lower() == ".pdf":
+            return "PDF: Claude may read text in it that isn't shown here"
+        return "image or font" if path.suffix.lower() in MEDIA else "unreadable program or data: blocked"
+    if data.startswith(b"#!") or not (path.suffix.lower() in PLAIN or PLAIN_NAMES.match(path.name)):
+        return "code: read it"
+    return "instructions"
 
 
 def check(folder: Path) -> tuple[list[str], list[str]]:
     stop, look = [], []
-    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+    for path in sorted(p for p in folder.rglob("*") if p.is_file() or p.is_symlink()):
         rel = path.relative_to(folder)
-        if path.is_symlink():
-            stop.append(f"{rel}: is a link to another file")
+        what = kind(path)
+        if what.endswith("blocked"):
+            stop.append(f"{rel}: is a {what.split(':')[0]}")
             continue
-        data = path.read_bytes()
-        if b"\0" in data[:4000]:
-            if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ttf", ".otf", ".woff", ".woff2", ".pdf", ".ico"):
-                stop.append(f"{rel}: a program or data file nobody can read")
+        if what.startswith(("image", "PDF")):
+            if what.startswith("PDF"):
+                look.append(f"{rel}: is a PDF, and Claude may read text in it that isn't shown here")
             continue
-        text = data.decode("utf-8", "replace")
-        if text.startswith("#!") or not (path.suffix.lower() in PLAIN or PLAIN_NAMES.match(path.name)):
+        if what.startswith("code"):
             look.append(f"{rel}: is code, not plain instructions")  # anything not known to be plain text counts as code
-        for rules, out in ((STOP, stop), (LOOK, look)):
-            for pattern, why in rules:
-                hit = re.search(pattern, text, re.I | re.M)
-                if hit:
-                    out.append(f"{rel}:{text[:hit.start()].count(chr(10)) + 1}: {why}")
+        if any(part.startswith(".") and part != ".gitignore" for part in rel.parts):
+            look.append(f"{rel}: is a hidden file")
+        found_stop, found_look = scan_text(path.read_bytes().decode("utf-8", "replace"), prose=what == "instructions")
+        stop += [f"{rel}:{n}: {why}" for n, why in found_stop]
+        look += [f"{rel}:{n}: {why}" for n, why in found_look]
     return stop, look
 
 
@@ -419,32 +663,223 @@ def cmd_check(args) -> int:
         for row in rows:
             print(f"{label}  {row}")
     print("Result: " + ("do not install" if stop else "read the LOOK lines first" if look else "instructions only, nothing flagged"))
+    if not stop:
+        print("Whatever the result, a person approves every skill before it installs. Next: review.")
     return 2 if stop else 1 if look else 0
 
 
-def cmd_install(args) -> int:
+# ---- Human review ---------------------------------------------------------------------------------------------------
+# review writes REVIEW.md and pins it to a fingerprint of the exact files. approve only runs for a person at a terminal,
+# only on the copy that was reviewed, and only after they type the skill's name. It is the only way in.
+
+def fingerprint(folder: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(p for p in folder.rglob("*") if p.is_file() or p.is_symlink()):
+        digest.update(path.relative_to(folder).as_posix().encode() + b"\0")
+        digest.update(os.readlink(path).encode() if path.is_symlink() else path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def visible(text: str) -> str:
+    """Show invisible characters as [U+200B] so a person reading REVIEW.md sees them."""
+    return "".join(ch if ch in "\n\t" or not (unicodedata.category(ch) in ("Cf", "Cc", "Co") or "\ufe00" <= ch <= "\ufe0e"
+                                                    or "\U000e0100" <= ch <= "\U000e01ef") else f"[U+{ord(ch):04X}]" for ch in text)
+
+
+def fence(text: str) -> str:
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(4, longest + 1)
+
+
+def command(name: str, to: str) -> str:
+    python = "py" if os.name == "nt" else "python3"
+    script = str(Path(__file__).resolve())
+    return f'{python} "{script}" approve {name} --to {to}'
+
+
+def default_tool() -> str:
+    tool = read_json(HOME / "settings.json", {}).get("tool", "claude")
+    return tool if tool in SKILL_DIRS else "claude"
+
+
+def changes(staged: Path) -> tuple[list[str], list[str]]:
+    """A list of what changed from the author's copy, and a capped diff of the text files."""
+    original, custom = staged / "original", staged / "custom"
+    files = lambda root: {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()} if root.is_dir() else set()  # noqa: E731
+    before, after = files(original), files(custom)
+    summary, diff = [], []
+    for rel in sorted(before | after):
+        if rel not in after:
+            summary.append(f"- removed: `{rel}`")
+        elif rel not in before:
+            summary.append(f"- added: `{rel}`")
+        elif (original / rel).read_bytes() != (custom / rel).read_bytes():
+            summary.append(f"- changed: `{rel}`")
+            if kind(custom / rel) in ("instructions", "code: read it"):
+                old = (original / rel).read_bytes().decode("utf-8", "replace").splitlines()
+                new = (custom / rel).read_bytes().decode("utf-8", "replace").splitlines()
+                diff += difflib.unified_diff(old, new, f"author/{rel}", f"yours/{rel}", lineterm="", n=2)
+    if len(diff) > 600:
+        diff = diff[:600] + [f"... {len(diff) - 600} more diff lines not shown. Compare the original/ and custom/ folders."]
+    return summary, [visible(row) for row in diff]
+
+
+def cmd_review(args) -> int:
+    name = safe_name(args.name)
+    staged = STAGING / name
+    folder = staged / "custom"
+    if not (folder / "SKILL.md").is_file():
+        raise SystemExit(f"{name} is not in staging. Run fetch first.")
+    stop, look = check(folder)
+    src = read_json(staged / "source.json", {})
+    stamp = fingerprint(folder)
+    summary, diff = changes(staged)
+    to = getattr(args, "to", None) or default_tool()
+    result = ("BLOCKED: do not install." if stop else
+              f"{len(look)} thing(s) for you to look at. Read each one below." if look else "Plain instructions, nothing flagged.")
+    out = [f"# Review: {name}", "",
+           "**Human review required.** Read this before you approve the skill. Claude and Codex can't approve it for you.", "",
+           f"- Source: {src.get('url', 'unknown')}", f"- Commit: `{src.get('commit', 'unknown')}`",
+           f"- Licence: {src.get('licence', 'unknown')}",
+           f"- Fingerprint: `{stamp[:16]}` (an approval only counts for this exact copy; any change means a new review)",
+           f"- Reviewed: {datetime.now(timezone.utc).isoformat(timespec='seconds')}", "",
+           "## What the check found", "", f"**{result}**", ""]
+    out += [f"- STOP `{visible(row)}`" for row in stop] + [f"- LOOK `{visible(row)}`" for row in look]
+    out += ["", "The check looks for known patterns: hidden or encoded instructions aimed at the AI, downloads that run,",
+            "back doors, saved keys and passwords, data sent out, wipes and security switched off. It can miss things,",
+            "so read the files too. Claude should explain every LOOK line to you in plain words.", "",
+            "## What was changed from the author's version", ""]
+    out += summary or ["Nothing. This is the author's copy as it was."]
+    if diff:
+        block = "\n".join(diff)
+        out += ["", fence(block) + "diff", block, fence(block)]
+    out += ["", "## Every file that will be installed", "", "| File | Size | What it is |", "|---|---|---|"]
+    paths = sorted(p for p in folder.rglob("*") if p.is_file() or p.is_symlink())
+    out += [f"| `{p.relative_to(folder).as_posix()}` | {p.lstat().st_size:,} bytes | {kind(p)} |" for p in paths]
+    out += ["", "## The files, as they will be installed", "",
+            "Invisible characters are shown as [U+XXXX]. Anything inside a hidden comment is shown as well."]
+    shown = 0
+    for p in paths:
+        rel = p.relative_to(folder).as_posix()
+        if kind(p) not in ("instructions", "code: read it"):
+            continue
+        body = visible(p.read_bytes().decode("utf-8", "replace"))
+        if len(body) > 200_000 or shown > 1_500_000:
+            out += ["", f"### {rel}", "", f"Too long to show here ({len(body):,} characters). Open it in `{p}`."]
+            continue
+        shown += len(body)
+        out += ["", f"### {rel}", "", fence(body) + "text", body, fence(body)]
+    out += ["", "## Approve it", ""]
+    if stop:
+        out += ["You can't. The check found something that blocks this skill. Drop it, or report the repo to its owner."]
+    else:
+        out += ["If you've read this and you're happy, open a terminal and run:", "", fence("") + "bash", command(name, to), fence(""), "",
+                "It shows the findings again and asks you to type the skill's name. That installs it, keeping a backup of",
+                "any older copy. In the Claude desktop app you can use the Terminal panel in the Code tab. On Windows use",
+                "PowerShell. If you're not happy, tell Claude to drop it."]
+    (staged / "REVIEW.md").write_text("\n".join(out) + "\n", encoding="utf-8")
+    write_json(staged / "review.json", {"fingerprint": stamp, "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                        "stop": stop, "look": look})
+    print(f"Review written: {staged / 'REVIEW.md'}")
+    print(f"{name} from {src.get('url', 'unknown')} (licence: {src.get('licence', 'unknown')})")
+    for label, rows in (("STOP", stop), ("LOOK", look)):
+        for row in rows:
+            print(f"{label}  {row}")
+    print(f"Changed from the author's version: {len(summary)} file(s)")
+    if stop:
+        print("Result: do not install. It can't be approved.")
+        return 2
+    print("Next: a person reads REVIEW.md, then approves it in their own terminal with:")
+    print(f"  {command(name, to)}")
+    print("Claude, Codex and scheduled runs can't approve it. Don't run that command for them.")
+    return 0
+
+
+def interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def cmd_approve(args) -> int:
     name = safe_name(args.name)
     if name in OWN:
         raise SystemExit(f"{name} is part of Skill Scan, so a downloaded skill can't replace it. Not installed.")
-    folder = STAGING / name / "custom"
+    staged = STAGING / name
+    folder = staged / "custom"
     if not (folder / "SKILL.md").is_file():
         raise SystemExit(f"{name} is not in staging. Run fetch first.")
-    stop, _ = check(folder)
+    if not interactive():
+        raise SystemExit("Not installed. Human review is required: a person has to run this command themselves, in a terminal, "
+                         "after reading REVIEW.md. Claude, Codex and scheduled runs can't approve a skill.")
+    review = read_json(staged / "review.json", None)
+    if not review:
+        raise SystemExit(f"{name} hasn't been reviewed. Run review first, then read {staged / 'REVIEW.md'}.")
+    stamp = fingerprint(folder)
+    if stamp != review.get("fingerprint"):
+        raise SystemExit(f"{name} changed after its review. Run review again and read the new {staged / 'REVIEW.md'}.")
+    stop, look = check(folder)
     if stop:
         print("\n".join(f"STOP  {row}" for row in stop))
         raise SystemExit("Not installed.")
-    target = SKILL_DIRS[args.to] / name
+    src = read_json(staged / "source.json", {})
+    print(f"\n{name} from {src.get('url', 'unknown')}\nCommit {src.get('commit', 'unknown')}, licence {src.get('licence', 'unknown')}")
+    print("\n".join(f"LOOK  {row}" for row in look) or "Nothing flagged.")
+    print(f"Review: {staged / 'REVIEW.md'}\nIt will be installed in {SKILL_DIRS[args.to] / name}\n")
+    try:
+        typed = input(f"Have you read the review? Type {name} to approve and install it, or press Enter to stop: ").strip()
+    except EOFError:
+        typed = ""
+    if typed != name:
+        print("Not approved. Nothing was installed.")
+        return 1
+    approval = {"name": name, "source": src.get("url"), "commit": src.get("commit"), "fingerprint": stamp, "to": args.to,
+                "approved_by": getpass.getuser(), "approved_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    write_json(staged / "approval.json", approval)
+    with open(HOME / "approvals.jsonl", "a", encoding="utf-8") as log:
+        log.write(json.dumps(approval) + "\n")
+    return install(name, args.to, stamp, approval)
+
+
+def install(name: str, to: str, stamp: str, approval: dict) -> int:
+    target = SKILL_DIRS[to] / name
     if target.is_symlink():
         raise SystemExit(f"{target} is a link to another folder. Not touched.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.parent / f".{name}.skill-scan-tmp"
+    if temp.exists():
+        shutil.rmtree(temp)
+    shutil.copytree(STAGING / name / "custom", temp, symlinks=True)
+    if fingerprint(temp) != stamp or check(temp)[0]:  # the copy going in is the copy that was approved
+        shutil.rmtree(temp)
+        raise SystemExit("The skill changed while it was being installed. Nothing was installed.")
+    write_json(temp / ".skill-scan.json", {**read_json(STAGING / name / "source.json", {}), "approval": approval})
     if target.exists():
         backup = HOME / "backups" / f"{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(target), str(backup))
         print(f"Your old copy is in {backup}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(folder, target)
-    shutil.copy(STAGING / name / "source.json", target / ".skill-scan.json")
+    temp.rename(target)
     print(f"Installed {target}\nTo remove it, delete that folder.")
+    return 0
+
+
+def cmd_waiting(args) -> int:
+    rows = []
+    for staged in sorted(p for p in STAGING.glob("*") if p.is_dir() and (p / "custom" / "SKILL.md").is_file()):
+        stamp = fingerprint(staged / "custom")
+        review, approval = read_json(staged / "review.json", {}), read_json(staged / "approval.json", {})
+        if approval.get("fingerprint") == stamp:
+            continue  # installed as reviewed
+        if not review:
+            state = "not reviewed yet: run review"
+        elif review.get("fingerprint") != stamp:
+            state = "changed since its review: run review again"
+        elif review.get("stop"):
+            state = "blocked by the check: drop it"
+        else:
+            state = f"waiting for a person to approve it ({len(review.get('look', []))} thing(s) to look at). Review: {staged / 'REVIEW.md'}"
+        rows.append(f"{staged.name}: {state}")
+    print("\n".join(rows) or "Nothing is waiting.")
     return 0
 
 
@@ -486,15 +921,23 @@ def main() -> int:
     p = sub.add_parser("check")
     p.add_argument("name")
     p.set_defaults(run=cmd_check)
-    p = sub.add_parser("install")
+    p = sub.add_parser("review", help="write REVIEW.md for a person to read")
     p.add_argument("name")
-    p.add_argument("--to", choices=tuple(SKILL_DIRS), default="claude")
-    p.set_defaults(run=cmd_install)
+    p.add_argument("--to", choices=tuple(SKILL_DIRS), default=None, help="which tool the approve command should install for")
+    p.set_defaults(run=cmd_review)
+    for word in ("approve", "install"):  # install is kept as another name, so older instructions still meet the human step
+        p = sub.add_parser(word, help="a person, in their own terminal: approve a reviewed skill and install it")
+        p.add_argument("name")
+        p.add_argument("--to", choices=tuple(SKILL_DIRS), default=None)
+        p.set_defaults(run=cmd_approve)
+    sub.add_parser("waiting", help="list the skills in staging and where each one is").set_defaults(run=cmd_waiting)
     p = sub.add_parser("drop")
     p.add_argument("name")
     p.set_defaults(run=cmd_drop)
     sub.add_parser("done").set_defaults(run=cmd_done)
     args = ap.parse_args()
+    if getattr(args, "to", "unset") is None:
+        args.to = default_tool()
     try:
         return args.run(args)
     except RuntimeError as exc:
